@@ -1,0 +1,158 @@
+name: T7500 llama.cpp - CUDA 12.4 + Vulkan (no AVX)
+
+# Manual build only. No models, drivers or credentials are uploaded.
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    env:
+      VULKAN_VERSION: '1.4.357.0'
+    steps:
+      - name: Checkout llama.cpp b13494
+        uses: actions/checkout@v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13494
+          persist-credentials: false
+
+      - name: Install CUDA 12.4 on build runner
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+
+      - name: Install Vulkan SDK on build runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'VulkanSDK-Installer.exe'
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_VERSION.exe"
+          curl.exe --fail --location --retry 3 --output "$installer" "$url"
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan SDK download failed' }
+          $process = Start-Process -FilePath $installer -ArgumentList '--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK setup failed: $($process.ExitCode)" }
+          $sdk = "C:\VulkanSDK\$env:VULKAN_VERSION"
+          if (!(Test-Path "$sdk\Bin\glslc.exe")) { throw 'Vulkan SDK glslc not found' }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=$sdk"
+          Add-Content $env:GITHUB_PATH "$sdk\Bin"
+
+      - name: Configure and build for Westmere and A16
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          ninja --version
+          if errorlevel 1 exit /b 1
+          nvcc --version
+          if errorlevel 1 exit /b 1
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+            -DCMAKE_CUDA_ARCHITECTURES=86 ^
+            -DBUILD_SHARED_LIBS=OFF ^
+            -DGGML_BACKEND_DL=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU=ON ^
+            -DGGML_CPU_ALL_VARIANTS=OFF ^
+            -DGGML_SSE42=ON ^
+            -DGGML_AVX=OFF ^
+            -DGGML_AVX2=OFF ^
+            -DGGML_AVX_VNNI=OFF ^
+            -DGGML_BMI2=OFF ^
+            -DGGML_AVX512=OFF ^
+            -DGGML_AVX512_VBMI=OFF ^
+            -DGGML_AVX512_VNNI=OFF ^
+            -DGGML_AVX512_BF16=OFF ^
+            -DGGML_OPENMP=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DGGML_CUDA_NCCL=OFF ^
+            -DGGML_VULKAN=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF ^
+            -DLLAMA_BUILD_TOOLS=ON ^
+            -DLLAMA_BUILD_SERVER=ON ^
+            -DLLAMA_BUILD_UI=ON ^
+            -DLLAMA_BUILD_BORINGSSL=OFF ^
+            -DLLAMA_OPENSSL=OFF ^
+            -DLLAMA_CURL=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --parallel 2 --target llama-cli llama-server
+          if errorlevel 1 exit /b 1
+
+      - name: Inspect executable dependencies
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          mkdir package
+          dumpbin /dependents build\bin\llama-cli.exe > package\dependencies-cli.txt
+          if errorlevel 1 exit /b 1
+          dumpbin /dependents build\bin\llama-server.exe > package\dependencies-server.txt
+          if errorlevel 1 exit /b 1
+          type package\dependencies-cli.txt
+          type package\dependencies-server.txt
+          git rev-parse HEAD > package\source-commit.txt
+          if errorlevel 1 exit /b 1
+
+      - name: Package binaries and local test launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item build/bin/llama-cli.exe package/
+          Copy-Item build/bin/llama-server.exe package/
+          Get-ChildItem build/bin -Filter '*.dll' | Copy-Item -Destination package/
+          Copy-Item LICENSE package/LICENSE-llama.cpp.txt
+          Copy-Item build/CMakeCache.txt package/
+          # Do not silently use newer system-wide C++ runtime DLLs on the target.
+          $deps = Get-Content package/dependencies-cli.txt,package/dependencies-server.txt
+          if ($deps -match '^\s*(MSVCP140[^\s]*|VCRUNTIME140[^\s]*)\.dll\s*$') {
+            throw 'Unexpected dynamic MSVC runtime dependency'
+          }
+          @'
+          @echo off
+          cd /d "%~dp0"
+          setlocal
+          set "CUDA_DLL_DIR=D:\llama-a16\cudart-llama-bin-win-cuda-12.4-x64"
+          if not exist "%CUDA_DLL_DIR%\cublas64_12.dll" (
+            echo CUDA 12.4 DLL directory not found. Edit CUDA_DLL_DIR in this CMD file.
+            pause
+            exit /b 1
+          )
+          set "PATH=%CUDA_DLL_DIR%;%PATH%"
+          llama-cli.exe --version
+          echo Version exit code: %errorlevel%
+          llama-cli.exe --list-devices
+          echo Device list exit code: %errorlevel%
+          pause
+          endlocal
+          '@ | Set-Content -Encoding ascii package/TEST_DEVICES.cmd
+          @'
+          Experimental llama.cpp build b13494 for Windows x64, Westmere (SSE4.2,
+          AVX disabled), CUDA 12.4 / sm_86 and Vulkan together.
+
+          No system installation is needed for this test. The existing NVIDIA
+          driver, Vulkan loader and CUDA 12.4 runtime DLLs are required.
+          TEST_DEVICES.cmd uses your existing CUDA DLL folder on D: only in the
+          process environment. Adjust this path in the CMD if needed.
+          Run TEST_DEVICES.cmd before loading any model.
+          Keep the existing working AMD/KoboldCpp installation unchanged.
+          A successful build is not proof of compatibility with Windows 10 1909,
+          TCC or mixed-device inference. No real GPU inference is tested on the
+          GitHub runner. Review both dependency logs and the device list locally.
+          '@ | Set-Content -Encoding ascii package/README.txt
+
+      - name: Upload test build
+        uses: actions/upload-artifact@v7
+        with:
+          name: llama-t7500-b13494-cuda124-vulkan-noavx
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 1
